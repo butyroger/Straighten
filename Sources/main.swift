@@ -170,6 +170,123 @@ enum Perspective {
                                               colorSpace: Enhancer.srgb) ?? img
     }
 
+    /// 縮小圖的亮度與彩度（左下為原點，y 向上），用來量紙緣
+    struct Features {
+        let w: Int, h: Int
+        var L: [Float], C: [Float]
+
+        init?(_ img: CGImage, maxSide: Double = 600) {
+            let k = min(1, maxSide / Double(max(img.width, img.height)))
+            let w = max(2, Int(Double(img.width) * k)), h = max(2, Int(Double(img.height) * k))
+            self.w = w; self.h = h
+            L = [Float](repeating: 0, count: w * h); C = L
+            var buf = [UInt8](repeating: 0, count: w * h * 4)
+            let ok = buf.withUnsafeMutableBytes { raw -> Bool in
+                guard let ctx = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                                          bytesPerRow: w * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+                ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return true
+            }
+            guard ok else { return nil }
+            for row in 0..<h {
+                for col in 0..<w {
+                    let i = (row * w + col) * 4
+                    let r = Float(buf[i]) / 255, g = Float(buf[i + 1]) / 255, b = Float(buf[i + 2]) / 255
+                    let j = (h - 1 - row) * w + col          // 換成 y 向上
+                    L[j] = 0.299 * r + 0.587 * g + 0.114 * b
+                    C[j] = max(r, g, b) - min(r, g, b)
+                }
+            }
+        }
+
+        func at(_ p: CGPoint) -> (Float, Float)? {
+            let x = Int(p.x), y = Int(p.y)
+            guard x >= 0, y >= 0, x < w, y < h else { return nil }
+            return (L[y * w + x], C[y * w + x])
+        }
+    }
+
+    /// 一條邊兩側的「紙緣」強度：邊內帶比邊外帶亮、彩度低的程度。
+    /// 真的紙緣整條都是同方向的落差；表格線、文字區塊兩側都是同一張紙，會互相抵消
+    static func stepScore(_ f: Features, _ a: CGPoint, _ b: CGPoint, inward: CGPoint) -> Double {
+        var v: [Double] = []
+        for t in stride(from: 0.08, through: 0.92, by: 0.03) {
+            let p = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+            var sum = 0.0, n = 0.0
+            for off in [2.0, 4.0, 6.0] {
+                guard let i = f.at(CGPoint(x: p.x + inward.x * off, y: p.y + inward.y * off)),
+                      let o = f.at(CGPoint(x: p.x - inward.x * off, y: p.y - inward.y * off)) else { continue }
+                // 紙張比背景亮、比背景不鮮豔；反方向（例如文字比紙暗）不算紙緣
+                sum += Double(max(0, i.0 - o.0) + max(0, o.1 - i.1) * 1.5); n += 1
+            }
+            if n > 0 { v.append(sum / n) }
+        }
+        guard v.count >= 10 else { return 0 }
+        // 取第 25 百分位：真的紙緣整條都有落差；文字行、表格線只有斷斷續續的落差
+        return v.sorted()[v.count / 4]
+    }
+
+    /// 量四條邊的紙緣強度（每條邊在法線方向小範圍搜尋落差最明顯的位置）。
+    /// 四角本身沿用 Vision：紙疊在一起或旁邊有表格框線時，自動吸附反而會吸錯
+    static func refine(_ img: CGImage, _ q: [CGPoint]) -> (quad: [CGPoint], scores: [Double]) {
+        guard q.count == 4, let f = Features(img) else { return (q, [0, 0, 0, 0]) }
+        let W = Double(f.w), H = Double(f.h)
+        let P = q.map { CGPoint(x: $0.x * W, y: $0.y * H) }
+        let cx = P.reduce(0) { $0 + $1.x } / 4, cy = P.reduce(0) { $0 + $1.y } / 4
+        let R = 0.015 * max(W, H)   // 容許 Vision 四角有幾個像素的誤差
+        var lines: [(CGPoint, CGPoint)] = []
+        var scores: [Double] = []
+        for i in 0..<4 {
+            let a = P[i], b = P[(i + 1) % 4]
+            let len = hypot(b.x - a.x, b.y - a.y)
+            guard len > 4 else { lines.append((a, b)); scores.append(0); continue }
+            var n = CGPoint(x: -(b.y - a.y) / len, y: (b.x - a.x) / len)
+            let mid = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+            if (cx - mid.x) * n.x + (cy - mid.y) * n.y < 0 { n = CGPoint(x: -n.x, y: -n.y) }
+            func moved(_ da: Double, _ db: Double) -> (CGPoint, CGPoint) {
+                (CGPoint(x: a.x + n.x * da, y: a.y + n.y * da), CGPoint(x: b.x + n.x * db, y: b.y + n.y * db))
+            }
+            var best = (0.0, 0.0), bestScore = stepScore(f, a, b, inward: n)
+            func search(_ c: (Double, Double), _ r: Double, _ step: Double) {
+                var da = c.0 - r
+                while da <= c.0 + r + 1e-9 {
+                    var db = c.1 - r
+                    while db <= c.1 + r + 1e-9 {
+                        let (a2, b2) = moved(da, db)
+                        let sc = stepScore(f, a2, b2, inward: n)
+                        if sc > bestScore { bestScore = sc; best = (da, db) }
+                        db += step
+                    }
+                    da += step
+                }
+            }
+            search((0, 0), R, 2)
+            search(best, 2, 1)
+            lines.append(moved(best.0, best.1))
+            scores.append(bestScore)
+        }
+        func intersect(_ l1: (CGPoint, CGPoint), _ l2: (CGPoint, CGPoint)) -> CGPoint? {
+            let (p, p2) = l1, (r, r2) = l2
+            let d1 = CGPoint(x: p2.x - p.x, y: p2.y - p.y), d2 = CGPoint(x: r2.x - r.x, y: r2.y - r.y)
+            let den = d1.x * d2.y - d1.y * d2.x
+            guard abs(den) > 1e-6 else { return nil }
+            let t = ((r.x - p.x) * d2.y - (r.y - p.y) * d2.x) / den
+            return CGPoint(x: p.x + d1.x * t, y: p.y + d1.y * t)
+        }
+        var out = q
+        for i in 0..<4 {
+            // 角點 i 是邊 i-1（P[i-1]→P[i]）與邊 i（P[i]→P[i+1]）的交點
+            if let c = intersect(lines[(i + 3) % 4], lines[i]) {
+                let nq = CGPoint(x: c.x / W, y: c.y / H)
+                if nq.x > -0.02, nq.x < 1.02, nq.y > -0.02, nq.y < 1.02 {
+                    out[i] = CGPoint(x: min(max(nq.x, 0), 1), y: min(max(nq.y, 0), 1))
+                }
+            }
+        }
+        return (out, scores)
+    }
+
     /// 用 Vision 自動找文件四角
     /// strict：四角超出畫面就不採用（文件沒有完整入鏡，偵測結果不可靠）
     static func detect(_ img: CGImage, strict: Bool = false) -> [CGPoint]? {
@@ -187,7 +304,7 @@ enum Perspective {
         let raw = [o.topLeft, o.topRight, o.bottomRight, o.bottomLeft]
         if strict && raw.contains(where: { $0.x < -0.01 || $0.x > 1.01 || $0.y < -0.01 || $0.y > 1.01 }) { return nil }
         let clamp = { (p: CGPoint) in CGPoint(x: min(max(p.x, 0), 1), y: min(max(p.y, 0), 1)) }
-        return [o.topLeft, o.topRight, o.bottomRight, o.bottomLeft].map(clamp)
+        return raw.map(clamp)
     }
 }
 
@@ -209,6 +326,8 @@ struct SmartResult {
 }
 
 enum Smart {
+    static let edgeThreshold = 0.02
+
     /// 自動偵測文件邊緣 → 四角校正 → 依文字行算歪斜角度 → 選擇增強模式
     static func analyze(_ raw: CGImage) -> SmartResult {
         var r = SmartResult()
@@ -218,8 +337,9 @@ enum Smart {
         if let q = Perspective.detect(raw, strict: true) {
             let area = polygonArea(q)
             let nearFull = zip(q, Perspective.full).allSatisfy { hypot($0.x - $1.x, $0.y - $1.y) < 0.03 }
-            // 內外明暗差要夠大（例如白紙在桌上），避免把滿版掃描檔裡的文字區塊當成文件邊緣
-            if area > 0.15 && !nearFull && edgeContrast(raw, q) > 0.12 {
+            // 至少兩條邊有明顯的紙緣落差（亮度或彩度），避免把滿版掃描檔裡的文字區塊當成文件邊緣
+            let strong = Perspective.refine(raw, q).scores.filter { $0 > Smart.edgeThreshold }.count
+            if area > 0.15 && !nearFull && strong >= 2 {
                 r.quad = q
                 r.isDocument = true
                 img = Perspective.apply(raw, q)
@@ -317,47 +437,6 @@ enum Smart {
             if acc >= total / 2 { return a }
         }
         return s.last?.0 ?? 0
-    }
-
-    /// 沿四條邊比較「邊內一點」與「邊外一點」的亮度差（0–1）。
-    /// 真的文件邊緣兩側是紙與桌面；文字區塊的邊兩側都是同一張紙。
-    /// 貼著畫面邊界的邊無法比較，會略過；可比較的邊少於 2 條就回傳 0。
-    static func edgeContrast(_ img: CGImage, _ q: [CGPoint]) -> Double {
-        let k = min(1, 400 / Double(max(img.width, img.height)))
-        let W = max(1, Int(Double(img.width) * k)), H = max(1, Int(Double(img.height) * k))
-        guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: W,
-                                  space: CGColorSpaceCreateDeviceGray(),
-                                  bitmapInfo: CGImageAlphaInfo.none.rawValue),
-              let data = ctx.data else { return 0 }
-        ctx.draw(img, in: CGRect(x: 0, y: 0, width: W, height: H))
-        let px = data.bindMemory(to: UInt8.self, capacity: W * H)
-        func lum(_ p: CGPoint) -> Double? {
-            guard p.x >= 0, p.x <= 1, p.y >= 0, p.y <= 1 else { return nil }
-            let col = min(W - 1, Int(p.x * Double(W))), row = min(H - 1, Int((1 - p.y) * Double(H)))
-            return Double(px[row * W + col]) / 255
-        }
-        let cx = q.reduce(0) { $0 + $1.x } / 4, cy = q.reduce(0) { $0 + $1.y } / 4
-        let off = 0.025
-        var diffs: [Double] = []
-        for i in q.indices {
-            let a = q[i], b = q[(i + 1) % 4]
-            var nx = -(b.y - a.y), ny = b.x - a.x
-            let len = hypot(nx, ny)
-            guard len > 0 else { continue }
-            nx /= len; ny /= len
-            let mid = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
-            if (cx - mid.x) * nx + (cy - mid.y) * ny < 0 { nx = -nx; ny = -ny }   // 法向量朝內
-            var sIn = 0.0, sOut = 0.0, n = 0.0
-            for t in stride(from: 0.15, through: 0.85, by: 0.05) {
-                let p = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
-                guard let vi = lum(CGPoint(x: p.x + nx * off, y: p.y + ny * off)),
-                      let vo = lum(CGPoint(x: p.x - nx * off, y: p.y - ny * off)) else { continue }
-                sIn += vi; sOut += vo; n += 1
-            }
-            if n >= 8 { diffs.append(abs(sIn - sOut) / n) }
-        }
-        guard diffs.count >= 2 else { return 0 }
-        return diffs.sorted()[diffs.count / 2 - (diffs.count % 2 == 0 ? 1 : 0)]   // 偏低的中位數，較保守
     }
 
     static func polygonArea(_ q: [CGPoint]) -> Double {
@@ -1744,8 +1823,7 @@ final class DocWindowController: NSWindowController, NSWindowDelegate {
         a.informativeText = "如果不儲存，修改將會遺失。"
         a.addButton(withTitle: "儲存")
         a.addButton(withTitle: "取消")
-        let discard = a.addButton(withTitle: "不儲存")
-        discard.hasDestructiveAction = true
+        a.addButton(withTitle: "不儲存")
         return a
     }
 
