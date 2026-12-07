@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION="1.0.2"
+VERSION="1.0.3"
 BUNDLE_ID="io.github.butyroger.straighten"
 APP="build/拉直.app"
 MODE="${1:-}"

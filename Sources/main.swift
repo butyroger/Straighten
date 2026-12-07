@@ -290,6 +290,32 @@ enum Perspective {
     /// 用 Vision 自動找文件四角
     /// strict：四角超出畫面就不採用（文件沒有完整入鏡，偵測結果不可靠）
     static func detect(_ img: CGImage, strict: Bool = false) -> [CGPoint]? {
+        // Vision 的結果會隨輸入尺寸跳動（同一張照片，有的尺寸會把某個角抓到紙外）。
+        // 原圖與兩種縮放各偵測一次，挑四條邊紙緣強度總和最高的
+        var candidates: [[CGPoint]] = []
+        for side in [0.0, 800, 2400] {
+            let src = side == 0 ? img : resized(img, maxSide: side) ?? img
+            if let q = detectOnce(src, strict: strict),
+               !candidates.contains(where: { c in zip(c, q).allSatisfy { hypot($0.x - $1.x, $0.y - $1.y) < 0.005 } }) {
+                candidates.append(q)
+            }
+        }
+        guard candidates.count > 1 else { return candidates.first }
+        return candidates.max { refine(img, $0).scores.reduce(0, +) < refine(img, $1).scores.reduce(0, +) }
+    }
+
+    private static func resized(_ img: CGImage, maxSide: Double) -> CGImage? {
+        let k = maxSide / Double(max(img.width, img.height))
+        let w = max(1, Int(Double(img.width) * k)), h = max(1, Int(Double(img.height) * k))
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage()
+    }
+
+    private static func detectOnce(_ img: CGImage, strict: Bool) -> [CGPoint]? {
         let doc = VNDetectDocumentSegmentationRequest()
         let rect = VNDetectRectanglesRequest()
         rect.maximumObservations = 1
