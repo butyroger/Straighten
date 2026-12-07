@@ -340,9 +340,13 @@ enum Smart {
             // 至少兩條邊有明顯的紙緣落差（亮度或彩度），避免把滿版掃描檔裡的文字區塊當成文件邊緣
             let strong = Perspective.refine(raw, q).scores.filter { $0 > Smart.edgeThreshold }.count
             if area > 0.15 && !nearFull && strong >= 2 {
-                r.quad = q
-                r.isDocument = true
-                img = Perspective.apply(raw, q)
+                // 攤平後的內容也要像紙本，避免把建築外牆、螢幕之類的四邊形當成文件
+                let flat = Perspective.apply(raw, q)
+                if looksLikePaper(flat) {
+                    r.quad = q
+                    r.isDocument = true
+                    img = flat
+                }
             }
         }
 
@@ -350,16 +354,26 @@ enum Smart {
         //    再用投影輪廓法在附近精修；沒有文字的照片改用地平線
         let first = measure(img)
         let lines = first.lines, textArea = first.textArea
-        if let a = first.angle {
+        let paper = r.isDocument || looksLikePaper(img)
+        // 不像紙本的照片，Vision 常把窗戶、磁磚當成文字框：要有很多行才相信
+        let textDoc = lines >= 12 && textArea > 0.04
+        if let a = first.angle, paper || textDoc {
             r.angle = projectionAngle(img, around: a, range: 2)
-        } else if let hz = first.horizon {
+        } else if paper {
+            // 抓不到橫排文字的文件（直式、手寫、表格）：橫向與直向各用投影法量一次，取比較確定的
+            let h = projection(img, around: 0, range: 6)
+            let v = rotated90(img).map { projection($0, around: 0, range: 6) } ?? (angle: 0, gain: 1)
+            let best = h.gain >= v.gain ? h : v
+            if best.gain > 1.05 { r.angle = best.angle }
+        } else if let hz = first.horizon, abs(hz) <= 5 {
+            // 地平線偵測在仰拍、透視明顯的照片上不可靠，只接受小角度
             r.angle = hz
         }
         if abs(r.angle) < 0.15 || abs(r.angle) > 30 { r.angle = 0 }
         r.angle = Geo.norm(r.angle)
 
         // 3. 增強：有文件邊緣或文字夠多視為文件
-        if lines >= 5 || textArea > 0.04 { r.isDocument = true }
+        if paper || textDoc { r.isDocument = true }
         r.enhance = r.isDocument ? .document : .auto
         return r
     }
@@ -384,12 +398,17 @@ enum Smart {
 
     /// 投影輪廓法：試轉不同角度，文字行對齊時「每列墨量」的起伏最大
     static func projectionAngle(_ img: CGImage, around a0: Double, range: Double) -> Double {
+        projection(img, around: a0, range: range).angle
+    }
+
+    /// 同上，另外回傳「轉正後的起伏 ÷ 不轉的起伏」，越大代表越確定
+    static func projection(_ img: CGImage, around a0: Double, range: Double) -> (angle: Double, gain: Double) {
         let k = min(1, 1000 / Double(max(img.width, img.height)))
         let W = max(1, Int(Double(img.width) * k)), H = max(1, Int(Double(img.height) * k))
         guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: W,
                                   space: CGColorSpaceCreateDeviceGray(),
                                   bitmapInfo: CGImageAlphaInfo.none.rawValue),
-              let data = ctx.data else { return a0 }
+              let data = ctx.data else { return (a0, 1) }
         let px = data.bindMemory(to: UInt8.self, capacity: W * H)
         ctx.interpolationQuality = .low
         let x0 = W / 6, x1 = W - W / 6   // 只看中間，避開邊框與桌面
@@ -425,7 +444,65 @@ enum Smart {
             return best
         }
         let coarse = search(a0, range, 0.2)
-        return search(coarse, 0.25, 0.02)
+        let best = search(coarse, 0.25, 0.02)
+        let base = score(a0)
+        return (best, base > 0 ? score(best) / base : 1)
+    }
+
+    /// 轉 90°（直式文字的欄變成列，好用同一套投影法量歪斜；旋轉不改變歪斜方向）
+    static func rotated90(_ img: CGImage) -> CGImage? {
+        let w = img.width, h = img.height
+        guard let ctx = CGContext(data: nil, width: h, height: w, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        ctx.translateBy(x: Double(h), y: 0)
+        ctx.rotate(by: .pi / 2)
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage()
+    }
+
+    /// 看起來像紙本文件：大部分是白而不鮮豔的底（各區塊各自比較，容許光線不均），
+    /// 深色筆跡少、彩色區域少。不靠文字辨識，所以直式文字、手寫也適用
+    static func looksLikePaper(_ img: CGImage) -> Bool {
+        let k = min(1, 400 / Double(max(img.width, img.height)))
+        let w = max(8, Int(Double(img.width) * k)), h = max(8, Int(Double(img.height) * k))
+        var buf = [UInt8](repeating: 0, count: w * h * 4)
+        let ok = buf.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                                      bytesPerRow: w * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard ok else { return false }
+        var L = [Double](repeating: 0, count: w * h), C = L
+        for i in 0..<(w * h) {
+            let r = Double(buf[i * 4]) / 255, g = Double(buf[i * 4 + 1]) / 255, b = Double(buf[i * 4 + 2]) / 255
+            L[i] = 0.299 * r + 0.587 * g + 0.114 * b
+            C[i] = max(r, g, b) - min(r, g, b)
+        }
+        let B = 8
+        var paper = 0, ink = 0, colored = 0
+        for by in 0..<B {
+            for bx in 0..<B {
+                let x0 = bx * w / B, x1 = (bx + 1) * w / B, y0 = by * h / B, y1 = (by + 1) * h / B
+                var ls: [Double] = []
+                for y in y0..<y1 { for x in x0..<x1 { ls.append(L[y * w + x]) } }
+                guard !ls.isEmpty else { continue }
+                ls.sort()
+                let white = ls[Int(Double(ls.count) * 0.9)]
+                for y in y0..<y1 {
+                    for x in x0..<x1 {
+                        let i = y * w + x
+                        if white > 0.45 && L[i] > white - 0.08 && C[i] < 0.12 { paper += 1 }
+                        else if white > 0.45 && L[i] < white - 0.3 { ink += 1 }
+                        if C[i] > 0.25 { colored += 1 }
+                    }
+                }
+            }
+        }
+        let n = Double(w * h)
+        return Double(paper) / n >= 0.68 && Double(ink) / n <= 0.15 && Double(colored) / n <= 0.15
     }
 
     static func weightedMedian(_ v: [(Double, Double)]) -> Double {
