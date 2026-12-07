@@ -61,7 +61,7 @@ macOS 內建的「預覽程式」只能旋轉 90°／180°，拍歪的照片或�
 
 ## 安裝
 
-需要 macOS 14 以上，以及 Xcode 或 Command Line Tools（`xcode-select --install`）。
+需要 macOS 12 以上，以及 Xcode 或 Command Line Tools（`xcode-select --install`）。
 
 ```bash
 git clone https://github.com/butyroger/Straighten.git

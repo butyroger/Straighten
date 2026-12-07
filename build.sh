@@ -11,7 +11,7 @@ VERSION="1.0.0"
 BUNDLE_ID="io.github.butyroger.straighten"
 APP="build/拉直.app"
 MODE="${1:-}"
-MIN_OS="14.0"
+MIN_OS="12.0"
 
 rm -rf build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

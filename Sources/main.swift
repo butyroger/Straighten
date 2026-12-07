@@ -1829,6 +1829,11 @@ final class DocWindowController: NSWindowController, NSWindowDelegate {
 
 // MARK: - App
 
+/// macOS 14 起改用 NSApp.activate()；舊系統用 activate(ignoringOtherApps:)
+@MainActor func activateApp() {
+    if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static var shared: AppDelegate!
@@ -1852,7 +1857,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return handled ? nil : e
         }
         if controllers.isEmpty { newController().showWindow(nil) }
-        NSApp.activate()
+        activateApp()
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -1943,7 +1948,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .credits: credits,
             NSApplication.AboutPanelOptionKey(rawValue: "Copyright"): "© 2026 butyroger · MIT License",
         ])
-        NSApp.activate()
+        activateApp()
     }
 
     @objc func openGitHub(_ sender: Any?) { NSWorkspace.shared.open(AppInfo.github) }
