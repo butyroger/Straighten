@@ -586,6 +586,28 @@ enum Renderer {
         return ctx.makeImage()
     }
 
+    /// 把圖片等比縮放置中放到 size 大小的白底上
+    static func place(_ img: CGImage, on size: CGSize) -> CGImage? {
+        let W = max(1, Int(size.width)), H = max(1, Int(size.height))
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        var cs = srgb
+        if let s = img.colorSpace, s.model == .rgb, s.supportsOutput { cs = s }
+        let bpc = img.bitsPerComponent > 8 ? 16 : 8
+        let info = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: bpc, bytesPerRow: 0,
+                                  space: cs, bitmapInfo: info)
+                ?? CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0,
+                             space: srgb, bitmapInfo: info)
+        else { return nil }
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
+        let w = Double(img.width), h = Double(img.height)
+        let k = min(Double(W) / w, Double(H) / h)
+        ctx.interpolationQuality = .high
+        ctx.draw(img, in: CGRect(x: (Double(W) - w * k) / 2, y: (Double(H) - h * k) / 2, width: w * k, height: h * k))
+        return ctx.makeImage()
+    }
+
     /// PDF 頁面考慮 /Rotate 後的顯示尺寸（點）
     static func pageSize(_ p: CGPDFPage) -> CGSize {
         let r = p.getBoxRect(.cropBox)
@@ -657,6 +679,32 @@ enum CropRatio: String, CaseIterable, Identifiable {
     }
 }
 
+/// 輸出紙張：內容等比縮放置中放進紙張，其餘補白
+enum Paper: String, CaseIterable, Identifiable {
+    case original = "原尺寸", a4Portrait = "A4 直式", a4Landscape = "A4 橫式"
+    var id: Self { self }
+
+    /// A4 尺寸（點）
+    static let a4 = CGSize(width: 595.276, height: 841.89)
+
+    /// 紙張尺寸（點），原尺寸為 nil
+    var points: CGSize? {
+        switch self {
+        case .original: return nil
+        case .a4Portrait: return Paper.a4
+        case .a4Landscape: return CGSize(width: Paper.a4.height, height: Paper.a4.width)
+        }
+    }
+
+    /// 把內容尺寸 c 往外補成紙張比例（不縮小內容）
+    func expand(_ c: CGSize) -> CGSize {
+        guard let p = points else { return c }
+        let r = p.width / p.height
+        return c.width / c.height > r ? CGSize(width: c.width, height: c.width / r)
+                                       : CGSize(width: c.height * r, height: c.height)
+    }
+}
+
 struct PageEdit: Equatable {
     var angle: Double = 0
     var crop: CGRect?          // nil = 預設範圍
@@ -667,6 +715,7 @@ struct EditState: Equatable {
     var pages: [PageEdit] = []
     var enhance: Enhance = .none
     var autoCrop = true        // 去除旋轉後的空白角
+    var paper: Paper = .original
 }
 
 @MainActor
@@ -699,7 +748,7 @@ final class Model: ObservableObject {
 
     var pageCount: Int { state.pages.count }
     var isDirty: Bool {
-        state.enhance != .none || state.pages.contains { $0.angle != 0 || $0.crop != nil || $0.quad != nil }
+        state.enhance != .none || state.paper != .original || state.pages.contains { $0.angle != 0 || $0.crop != nil || $0.quad != nil }
     }
 
     /// 頁面尺寸（四角校正後的尺寸）
@@ -764,6 +813,18 @@ final class Model: ObservableObject {
         set { newStep(); edit { $0.autoCrop = newValue }; newStep() }
     }
 
+    var paper: Paper {
+        get { state.paper }
+        set { newStep(); edit { $0.paper = newValue }; newStep() }
+    }
+
+    /// 紙張範圍（與裁切範圍同座標、以裁切中心為中心）；原尺寸時等於裁切範圍
+    func paperRect(_ i: Int) -> CGRect {
+        let c = effectiveCrop(i)
+        let s = state.paper.expand(c.size)
+        return CGRect(x: c.midX - s.width / 2, y: c.midY - s.height / 2, width: s.width, height: s.height)
+    }
+
     func setCrop(_ r: CGRect?) { editPage { $0.crop = r } }
 
     func straighten(by d: Double) {
@@ -778,6 +839,7 @@ final class Model: ObservableObject {
         edit {
             if $0.pages.indices.contains(pageIndex) { $0.pages[pageIndex] = PageEdit() }
             $0.enhance = .none
+            $0.paper = .original
         }
         newStep()
         ratio = .free
@@ -998,7 +1060,7 @@ final class Model: ObservableObject {
             liveKey = ""
             liveImage = nil
             state = EditState(pages: Array(repeating: PageEdit(), count: origSizes.count),
-                              enhance: .none, autoCrop: state.autoCrop)
+                              enhance: .none, autoCrop: state.autoCrop, paper: .original)
             undoManager?.removeAllActions()
             lastEdit = .distantPast
             pageIndex = 0
@@ -1153,8 +1215,16 @@ final class Model: ObservableObject {
         if let q = state.pages[0].quad { src = Perspective.apply(src, q) }
         src = Enhancer.apply(src, state.enhance)
         let opaque = UTType(type as String)?.conforms(to: .jpeg) ?? false   // JPEG 沒有透明，空白角補白
-        guard let out = Renderer.render(src, deg: state.pages[0].angle, crop: outputCrop(0, inset: 1), opaque: opaque)
+        guard var out = Renderer.render(src, deg: state.pages[0].angle, crop: outputCrop(0, inset: 1), opaque: opaque)
         else { throw AppError("影像處理失敗") }
+        var dpi: Double?
+        if let paper = state.paper.points {
+            let s = state.paper.expand(CGSize(width: out.width, height: out.height))
+            guard let placed = Renderer.place(out, on: CGSize(width: s.width.rounded(), height: s.height.rounded()))
+            else { throw AppError("影像處理失敗") }
+            out = placed
+            dpi = Double(out.width) / (paper.width / 72)
+        }
 
         var p = imageProps
         for k in [kCGImagePropertyPixelWidth, kCGImagePropertyPixelHeight, kCGImagePropertyDepth,
@@ -1170,6 +1240,23 @@ final class Model: ObservableObject {
             exif[kCGImagePropertyExifPixelXDimension] = out.width
             exif[kCGImagePropertyExifPixelYDimension] = out.height
             p[kCGImagePropertyExifDictionary] = exif
+        }
+        if let dpi {   // 設定解析度，列印時剛好是 A4
+            p[kCGImagePropertyDPIWidth] = dpi
+            p[kCGImagePropertyDPIHeight] = dpi
+            if var jfif = p[kCGImagePropertyJFIFDictionary] as? [CFString: Any] {
+                jfif[kCGImagePropertyJFIFXDensity] = dpi
+                jfif[kCGImagePropertyJFIFYDensity] = dpi
+                jfif[kCGImagePropertyJFIFDensityUnit] = 1
+                p[kCGImagePropertyJFIFDictionary] = jfif
+            }
+            p.removeValue(forKey: kCGImagePropertyPNGDictionary)
+            if var tiff = p[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+                tiff[kCGImagePropertyTIFFXResolution] = dpi
+                tiff[kCGImagePropertyTIFFYResolution] = dpi
+                tiff[kCGImagePropertyTIFFResolutionUnit] = 2
+                p[kCGImagePropertyTIFFDictionary] = tiff
+            }
         }
         p[kCGImageDestinationLossyCompressionQuality] = 0.95
 
@@ -1200,10 +1287,19 @@ final class Model: ObservableObject {
             guard let page = doc.page(at: i + 1) else { continue }
             let sz = size(i), orig = origSizes[i], a = state.pages[i].angle, quad = state.pages[i].quad
             let crop = outputCrop(i, inset: 0.5)
-            var box = CGRect(origin: .zero, size: crop.size)
-            let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
+            let box = CGRect(origin: .zero, size: crop.size)
+            var media = CGRect(origin: .zero, size: state.paper.points ?? crop.size)
+            let boxData = NSData(bytes: &media, length: MemoryLayout<CGRect>.size)
             ctx.beginPDFPage([kCGPDFContextMediaBox: boxData] as CFDictionary)
             ctx.saveGState()
+            if media.size != box.size {   // 放到紙張上：等比縮放置中，其餘補白
+                ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+                ctx.fill(media)
+                let k = min(media.width / box.width, media.height / box.height)
+                ctx.translateBy(x: (media.width - box.width * k) / 2, y: (media.height - box.height * k) / 2)
+                ctx.scaleBy(x: k, y: k)
+                ctx.clip(to: box)
+            }
             if state.enhance == .none && quad == nil {
                 // 向量輸出：文字仍可選取
                 ctx.translateBy(x: -crop.minX, y: -crop.minY)
@@ -1277,7 +1373,12 @@ final class CanvasView: NSView {
         guard model.state.pages.indices.contains(i) else { return nil }
         let sz = perspectiveMode ? model.origSizes[i] : model.size(i)
         let a = perspectiveMode ? 0 : model.angle
-        let bb = Geo.bounds(sz.width, sz.height, a)
+        var bb = Geo.bounds(sz.width, sz.height, a)
+        if !perspectiveMode && model.state.paper != .original {   // 紙張外框也要放得下
+            let p = model.paperRect(i)
+            bb.width = max(bb.width, 2 * max(-p.minX, p.maxX))
+            bb.height = max(bb.height, 2 * max(-p.minY, p.maxY))
+        }
         let m = 28.0
         scale = max(0.0001, min((bounds.width - 2 * m) / bb.width, (bounds.height - 2 * m) / bb.height))
         center = CGPoint(x: bounds.midX, y: bounds.midY)
@@ -1313,6 +1414,25 @@ final class CanvasView: NSView {
         ctx.addPath(path)
         ctx.setFillColor(CGColor(gray: 0, alpha: 0.6))
         ctx.fillPath(using: .evenOdd)
+
+        if model.state.paper != .original {   // 紙張外框：補白的部分
+            let paper = toView(model.paperRect(model.pageIndex))
+            let margin = CGMutablePath()
+            margin.addRect(paper)
+            margin.addRect(frame)
+            ctx.addPath(margin)
+            ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+            ctx.fillPath(using: .evenOdd)
+            ctx.setStrokeColor(NSColor.systemBlue.cgColor)
+            ctx.setLineWidth(1)
+            ctx.setLineDash(phase: 0, lengths: [5, 3])
+            ctx.stroke(paper.insetBy(dx: 0.5, dy: 0.5))
+            ctx.setLineDash(phase: 0, lengths: [])
+            (model.state.paper.rawValue as NSString).draw(at: CGPoint(x: paper.minX + 4, y: paper.maxY + 6), withAttributes: [
+                .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: NSColor.systemBlue,
+            ])
+        }
 
         let cropping = model.tool == .crop
         if model.showGrid || (cropping && drag != nil) {
@@ -1734,6 +1854,11 @@ struct ContentView: View {
                     Toggle("去除空白角", isOn: $model.autoCrop)
                     Toggle("格線", isOn: $model.showGrid)
                     Spacer()
+                    Picker("輸出", selection: $model.paper) {
+                        ForEach(Paper.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .frame(width: 150)
+                    .help("把結果等比縮放置中放到 A4 紙上，其餘補白")
                     Picker("掃描增強", selection: $model.enhance) {
                         ForEach(Enhance.allCases) { Text($0.rawValue).tag($0) }
                     }
@@ -1820,6 +1945,11 @@ struct HelpView: View {
                     Item(key: "框內／框外", text: "框內拖曳移動，框外拖曳重畫"),
                     Item(key: "比例", text: "自由、原始、1:1、4:3、3:2、16:9、A4"),
                     Item(key: "去除空白角", text: "旋轉後不留空白角，裁切框也不會超出圖片"),
+                ])
+                section("輸出紙張", "doc", [
+                    Item(key: "A4 直式／橫式", text: "結果等比縮放置中放到 A4 上，其餘補白，畫面上藍色虛線是紙張範圍"),
+                    Item(key: "PDF", text: "每頁都變成 A4（210×297 mm），只旋轉、裁切時仍維持向量"),
+                    Item(key: "圖片", text: "不縮小內容，只往外補白成 A4 比例，並設定解析度讓列印剛好 A4"),
                 ])
                 section("四角校正（P）", "perspective", [
                     Item(key: "拖四個角", text: "對齊文件邊緣，拍歪的四邊形會攤平成長方形"),
